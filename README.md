@@ -95,7 +95,9 @@ tern.setup({ timeout_ms = 3000, poll_ms = 20, data_dir = nil })
 
 ## 工作原理
 
-Tern 没有面向外部进程的 `cx.agents:ask` CLI，所以用插件数据目录里的 JSON 文件做桥接：
+列出 agent 直接用 Tern 1.0.2+ 的 CLI：`tern agents --json` 返回与 `cx.agents:list()` 一致的 agent 行，再用 `tern inspect --json` 按 `TERN_PANE` 找到当前 pane 的 tab / session / cwd，算出 `same_tab` / `same_session` / `same_cwd`。CLI 路径取 `TERN_EXE`（Tern 在每个 pane 注入），找不到时退回 PATH 里的 `tern`。
+
+Tern 没有面向外部进程的 `cx.agents:ask` CLI，所以只有投递 prompt 走插件数据目录里的 JSON 文件桥接：
 
 ```text
 <state>/plugin-data/tern-nvim-agent/bridge/
@@ -107,18 +109,16 @@ Tern 没有面向外部进程的 `cx.agents:ask` CLI，所以用插件数据目�
 
 ```json
 // 请求（Neovim → Tern）
-{"id":"123-1-456","op":"list","pane":17}
 {"id":"123-2-789","op":"ask","pane":17,"target":8589934600,"text":"hello"}
 
 // 响应（Tern → Neovim）
-{"ok":true,"id":"123-1-456","agents":[...],"self":{"pane":17,"tab":18,"session":4,"cwd":"..."}}
-{"ok":true,"id":"123-2-789","pane":8589934600}
-{"ok":false,"id":"...","error":"no agent in pane 999"}
+{"ok":true,"id":"123-2-789","pane":8589934600,"status":"accepted"}
+{"ok":false,"id":"...","status":"busy","error":"agent busy"}
 ```
 
 - Tern 窗口插件每 50ms 轮询 `requests/`，逐个处理并写响应、删除请求；插件重载时清理残留文件。
+- `ask` 使用 `cx.agents:try_ask` 返回 `accepted` / `queued` / `busy` / `exited`；`busy` / `exited` 会作为失败回传 Neovim。旧版 Tern 没有 `try_ask` 时退回 `cx.agents:ask`。
 - 路径解析规则与 Tern 文档一致：Windows `%LOCALAPPDATA%\Tern\plugin-data\tern-nvim-agent`；macOS `~/Library/Application Support/Tern/plugin-data/tern-nvim-agent`；Linux `$XDG_STATE_HOME/tern/plugin-data/tern-nvim-agent`（默认 `~/.local/state/tern`）；设置 `TERN_CONFIG_DIR` 时为其目录下的 `plugin-data/tern-nvim-agent`。可用 `TERN_NVIM_AGENT_DATA_DIR` 或 `tern.setup({ data_dir = ... })` 覆盖。
-- `ask` 只接受 `cx.agents:list()` 中存在的 agent pane，非空文本；投递是 Tern 的 `cx.agents:ask` 异步队列语义（prompt 会在 composer ready 后提交），本模块不等回复。
 
 ## 限制
 

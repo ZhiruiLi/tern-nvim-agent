@@ -2,9 +2,10 @@
 ---
 --- This is the Neovim half of tern-nvim-agent. It needs the Tern window
 --- plugin from this repository (plugin.toml + window.luau) to be linked or
---- installed in Tern. Tern injects TERN_PANE into every pane it starts; the
---- plugin answers list/ask requests over a small file bridge in its data
---- directory because Tern has no external CLI for cx.agents:ask.
+--- installed in Tern. Tern injects TERN_PANE into every pane it starts.
+--- Agent listing uses `tern agents --json` / `tern inspect --json`; only
+--- asking an agent uses the file bridge, because Tern has no CLI for
+--- cx.agents:ask.
 ---
 --- Typical keymaps:
 ---   <leader>hp  send paragraph
@@ -28,6 +29,10 @@ local sequence = 0
 
 local function obj(value)
   return type(value) == "table" and value or {}
+end
+
+local function str(value)
+  return type(value) == "string" and value or ""
 end
 
 local function notify(level, message)
@@ -112,62 +117,61 @@ local function write_atomic(path, body)
   return true
 end
 
---- Locate the Tern CLI for waking an idle Tern window.
+--- Locate the Tern CLI. Tern sets TERN_EXE in every pane's environment.
 local function tern_executable()
   local env_exe = vim.env.TERN_EXE
   if env_exe and env_exe ~= "" and vim.fn.executable(env_exe) == 1 then
     return env_exe
   end
-  for _, name in ipairs({ "tern", "tern.com", "tern.exe" }) do
-    local resolved = vim.fn.exepath(name)
-    if resolved ~= "" and vim.fn.executable(resolved) == 1 then
-      return resolved
-    end
-  end
-  if vim.fn.has("win32") == 1 then
-    local local_app = vim.env.LOCALAPPDATA or ""
-    if local_app ~= "" then
-      local candidates = {
-        vim.fs.joinpath(local_app, "Programs", "Tern", "tern.com"),
-        vim.fs.joinpath(local_app, "Programs", "Tern", "tern.exe"),
-        vim.fs.joinpath(local_app, "Microsoft", "WinGet", "Links", "tern.com"),
-      }
-      for _, candidate in ipairs(candidates) do
-        if vim.fn.executable(candidate) == 1 then
-          return candidate
-        end
-      end
-    end
-  else
-    for _, candidate in ipairs({ "/Applications/Tern.app/Contents/MacOS/tern", vim.fn.expand("~/.local/bin/tern") }) do
-      if vim.fn.executable(candidate) == 1 then
-        return candidate
-      end
-    end
+  local resolved = vim.fn.exepath("tern")
+  if resolved ~= "" and vim.fn.executable(resolved) == 1 then
+    return resolved
   end
   return nil
 end
 
-local tern_exe_cache = nil
-local tern_exe_checked = false
+--- Run `tern ...` and return its stdout, or nil + error message.
+local function tern_cli(args, timeout_ms)
+  local exe = tern_executable()
+  if not exe then
+    return nil, "没有找到 tern 可执行文件（TERN_EXE 未设置且 PATH 里没有 tern）"
+  end
+  local ok, job = pcall(vim.system, vim.list_extend({ exe }, args), { text = true })
+  if not ok then
+    return nil, "调用 tern 失败: " .. tostring(job)
+  end
+  local result = job:wait(timeout_ms or M.config.timeout_ms)
+  if result.code ~= 0 then
+    local err = vim.trim(result.stderr ~= "" and result.stderr or result.stdout)
+    return nil, err ~= "" and err or ("tern " .. table.concat(args, " ") .. " 退出码 " .. tostring(result.code))
+  end
+  return result.stdout
+end
+
+---@param path string
+---@return string
+local function normalize_dir(path)
+  local normalized = (tostring(path or ""):gsub("\\", "/")):gsub("/+$", "")
+  if vim.fn.has("win32") == 1 then
+    return normalized:lower()
+  end
+  return normalized
+end
 
 --- Tern pauses window-half timers while the window is idle, so the bridge
 --- poller in window.luau may not run on its own. Run the plugin's dispatch
 --- action through `tern ctl`, which reaches the window as a normal command
 --- event and drains the queue without changing focus.
 local function wake_window(pane)
-  if not tern_exe_checked then
-    tern_exe_checked = true
-    tern_exe_cache = tern_executable()
-  end
-  if not tern_exe_cache then
+  local tern_exe = tern_executable()
+  if not tern_exe then
     return
   end
   local socket = vim.env.TERN_PANE_SOCKET
   local argv
   if socket and socket ~= "" then
     argv = {
-      tern_exe_cache,
+      tern_exe,
       "ctl",
       "plugins",
       "run",
@@ -176,7 +180,7 @@ local function wake_window(pane)
   else
     -- Without a daemon relay endpoint (for example a headless test that only
     -- sets TERN_PANE), a redraw through `tern focus` is the fallback wake.
-    argv = { tern_exe_cache, "focus", tostring(pane) }
+    argv = { tern_exe, "focus", tostring(pane) }
   end
   pcall(vim.fn.jobstart, argv, {
     stdout_buffered = false,
@@ -265,35 +269,80 @@ function M.ping(timeout_ms)
   return response
 end
 
---- List agents in this Tern window.
+--- Find the current pane's tab, session and cwd from `tern inspect --json`.
+---@param pane number
+---@return { tab: number, session: number, cwd: string }, string?
+local function pane_info(pane)
+  local stdout, err = tern_cli({ "inspect", "--json" })
+  if not stdout then
+    return { tab = 0, session = 0, cwd = "" }, err
+  end
+  local ok, data = pcall(vim.json.decode, stdout)
+  if not ok or type(data) ~= "table" then
+    return { tab = 0, session = 0, cwd = "" }, "解析 tern inspect 输出失败"
+  end
+  for _, session in ipairs(obj(data.sessions)) do
+    for _, tab in ipairs(obj(session.tabs)) do
+      for _, block in ipairs(obj(tab.blocks)) do
+        if tonumber(block.id) == pane then
+          return {
+            tab = tonumber(tab.id) or 0,
+            session = tonumber(session.id) or 0,
+            cwd = str(block.cwd),
+          }
+        end
+      end
+    end
+  end
+  return { tab = 0, session = 0, cwd = "" }
+end
+
+--- List agents in this Tern window via `tern agents --json`.
 --- filter may be a function(agent) -> boolean or a field table, e.g. { same_tab = true }.
 --- Returns a list sorted by same tab/session/focus, or nil + error.
 function M.agents(filter)
-  local response, err = request("list", {})
-  if not response then
+  if not M.pane() then
+    return nil, "当前不在 Tern 窗格内（未设置 TERN_PANE）"
+  end
+  local stdout, err = tern_cli({ "agents", "--json" })
+  if not stdout then
     return nil, err
   end
+  local ok, agents = pcall(vim.json.decode, stdout)
+  if not ok or type(agents) ~= "table" then
+    return nil, "解析 tern agents 输出失败: " .. tostring(agents)
+  end
+  local self_info = pane_info(M.pane())
+  local self_cwd = normalize_dir(self_info.cwd)
   local result = {}
-  for _, item in ipairs(obj(response.agents)) do
+  for _, item in ipairs(agents) do
     local agent = obj(item)
+    local command = str(agent.command)
+    if command == "" then
+      command = str(agent.agent_command)
+    end
+    local state = str(agent.state)
+    local cwd = str(agent.cwd)
+    local tab = tonumber(agent.tab) or 0
+    local session = tonumber(agent.session) or 0
     local row = {
       pane = tonumber(agent.pane) or 0,
       address = tostring(agent.pane or ""),
-      command = type(agent.command) == "string" and agent.command or "",
-      model = type(agent.model) == "string" and agent.model or "",
-      cwd = type(agent.cwd) == "string" and agent.cwd or "",
-      state = type(agent.state) == "string" and agent.state or "",
-      status = type(agent.state) == "string" and agent.state or "",
-      last_message = type(agent.last_message) == "string" and agent.last_message or "",
-      delivery_error = type(agent.delivery_error) == "string" and agent.delivery_error or "",
-      title = type(agent.title) == "string" and agent.title or "",
-      tab = tonumber(agent.tab) or 0,
-      session = tonumber(agent.session) or 0,
-      same_tab = agent.same_tab == true,
-      same_session = agent.same_session == true,
-      same_cwd = agent.same_cwd == true,
+      command = command,
+      model = str(agent.model),
+      cwd = cwd,
+      state = state,
+      status = state,
+      last_message = str(agent.last_message),
+      delivery_error = str(agent.delivery_error),
+      title = str(agent.title),
+      tab = tab,
+      session = session,
+      same_tab = self_info.tab ~= 0 and tab == self_info.tab,
+      same_session = self_info.session ~= 0 and session == self_info.session,
+      same_cwd = self_cwd ~= "" and normalize_dir(cwd) == self_cwd,
       focused = agent.focused == true,
-      kind = type(agent.kind) == "string" and agent.kind or "",
+      kind = str(agent.kind),
     }
     local include = true
     if type(filter) == "function" then

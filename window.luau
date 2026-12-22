@@ -3,9 +3,9 @@
 --
 -- Neovim writes JSON requests under <plugin data>/bridge/requests/<id>.json;
 -- this window half answers them in <plugin data>/bridge/responses/<id>.json.
--- The file bridge keeps the integration self-contained: Tern does not expose
--- a built-in CLI action for asking an agent block, while the window plugin API
--- does (cx.agents). Polling reads only small files on the UI thread.
+-- The file bridge keeps asking self-contained: Tern's CLI lists agents
+-- (`tern agents --json`) but has no CLI action for cx.agents:ask.
+-- Polling reads only small files on the UI thread.
 
 local PLUGIN_ID = "tern-nvim-agent"
 local VERSION = "0.1.0"
@@ -34,15 +34,6 @@ local function asNumber(value: any): number?
 	return nil
 end
 
-local function normalizeDir(path: string): string
-	local normalized = string.gsub(path, "\\", "/")
-	normalized = string.gsub(normalized, "/+$", "")
-	if tern.runtime.os == "windows" then
-		normalized = string.lower(normalized)
-	end
-	return normalized
-end
-
 local function responsePath(id: string): string
 	return RESPONSE_DIR .. "/" .. id .. ".json"
 end
@@ -58,75 +49,6 @@ local function errorResponse(id: string, message: string)
 	writeResponse(id, { ok = false, id = id, error = message })
 end
 
-local function listAgents(cx: WindowCx, selfPane: number, requestId: string): { [string]: any }
-	local paneById: { [number]: PaneInfo } = {}
-	for _, pane in cx.session:panes() do
-		paneById[pane.pane] = pane
-	end
-	local tabSession: { [number]: number } = {}
-	for _, tab in cx.session:tabs() do
-		tabSession[tab.id] = tab.session
-	end
-
-	local myTab = cx.session:tab_of(selfPane)
-	local mySession: number? = nil
-	if myTab ~= nil then
-		mySession = tabSession[myTab]
-	end
-	local selfInfo = paneById[selfPane]
-	local selfCwd = if selfInfo ~= nil then asString(selfInfo.cwd) else ""
-
-	local rows: { any } = {}
-	for _, agent in cx.agents:list() do
-		local info = paneById[agent.pane]
-		local tab: number? = nil
-		if info ~= nil then
-			tab = info.tab
-		end
-		if tab == nil then
-			tab = cx.session:tab_of(agent.pane)
-		end
-		local session: number? = nil
-		if tab ~= nil then
-			session = tabSession[tab]
-		end
-		local cwd = asString(agent.cwd)
-		local sameCwd = false
-		if cwd ~= "" and selfCwd ~= "" and normalizeDir(cwd) == normalizeDir(selfCwd) then
-			sameCwd = true
-		end
-		table.insert(rows, {
-			pane = agent.pane,
-			command = asString(agent.command),
-			model = asString(agent.model),
-			cwd = cwd,
-			state = asString(agent.state),
-			last_message = asString(agent.last_message),
-			delivery_error = asString(agent.delivery_error),
-			title = if info ~= nil then asString(info.title) else "",
-			tab = tab or 0,
-			session = session or 0,
-			same_tab = tab ~= nil and tab == myTab,
-			same_session = session ~= nil and session == mySession,
-			same_cwd = sameCwd,
-			focused = info ~= nil and info.focused == true,
-			kind = if info ~= nil then asString(info.kind) else "",
-		})
-	end
-
-	return {
-		ok = true,
-		id = requestId,
-		agents = tern.json.array(rows),
-		self = {
-			pane = selfPane,
-			tab = myTab or 0,
-			session = mySession or 0,
-			cwd = selfCwd,
-		},
-	}
-end
-
 local function handleRequest(cx: WindowCx, request: { [string]: any }): { [string]: any }
 	local id = asString(request.id)
 	local op = asString(request.op)
@@ -140,21 +62,9 @@ local function handleRequest(cx: WindowCx, request: { [string]: any }): { [strin
 		}
 	end
 
-	if op == "list" then
-		local selfPane = asNumber(request.pane)
-		if selfPane == nil then
-			return { ok = false, id = id, error = "list requires a numeric pane" }
-		end
-		return listAgents(cx, selfPane, id)
-	end
-
 	if op == "ask" then
-		local selfPane = asNumber(request.pane)
 		local target = asNumber(request.target)
 		local text = request.text
-		if selfPane == nil then
-			return { ok = false, id = id, error = "ask requires a numeric pane" }
-		end
 		if target == nil then
 			return { ok = false, id = id, error = "ask requires a numeric target pane" }
 		end
@@ -162,25 +72,24 @@ local function handleRequest(cx: WindowCx, request: { [string]: any }): { [strin
 			return { ok = false, id = id, error = "ask requires non-empty text" }
 		end
 
-		local targetPane: number = target
-		local known = false
-		for _, agent in cx.agents:list() do
-			if agent.pane == targetPane then
-				known = true
-				break
+		local status = "accepted"
+		local ok, result = pcall(function()
+			if type(cx.agents.try_ask) == "function" then
+				return cx.agents:try_ask(target, text)
 			end
-		end
-		if not known then
-			return { ok = false, id = id, error = "no agent in pane " .. tostring(targetPane) }
-		end
-
-		local ok, err = pcall(function()
-			cx.agents:ask(targetPane, text)
+			cx.agents:ask(target, text)
+			return nil
 		end)
 		if not ok then
-			return { ok = false, id = id, error = tostring(err) }
+			return { ok = false, id = id, error = tostring(result) }
 		end
-		return { ok = true, id = id, pane = targetPane }
+		if type(result) == "table" then
+			status = asString(result.status)
+			if status == "busy" or status == "exited" then
+				return { ok = false, id = id, status = status, error = "agent " .. status }
+			end
+		end
+		return { ok = true, id = id, pane = target, status = status }
 	end
 
 	return { ok = false, id = id, error = "unknown op: " .. op }
