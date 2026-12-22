@@ -112,6 +112,78 @@ local function write_atomic(path, body)
   return true
 end
 
+--- Locate the Tern CLI for waking an idle Tern window.
+local function tern_executable()
+  local env_exe = vim.env.TERN_EXE
+  if env_exe and env_exe ~= "" and vim.fn.executable(env_exe) == 1 then
+    return env_exe
+  end
+  for _, name in ipairs({ "tern", "tern.com", "tern.exe" }) do
+    local resolved = vim.fn.exepath(name)
+    if resolved ~= "" and vim.fn.executable(resolved) == 1 then
+      return resolved
+    end
+  end
+  if vim.fn.has("win32") == 1 then
+    local local_app = vim.env.LOCALAPPDATA or ""
+    if local_app ~= "" then
+      local candidates = {
+        vim.fs.joinpath(local_app, "Programs", "Tern", "tern.com"),
+        vim.fs.joinpath(local_app, "Programs", "Tern", "tern.exe"),
+        vim.fs.joinpath(local_app, "Microsoft", "WinGet", "Links", "tern.com"),
+      }
+      for _, candidate in ipairs(candidates) do
+        if vim.fn.executable(candidate) == 1 then
+          return candidate
+        end
+      end
+    end
+  else
+    for _, candidate in ipairs({ "/Applications/Tern.app/Contents/MacOS/tern", vim.fn.expand("~/.local/bin/tern") }) do
+      if vim.fn.executable(candidate) == 1 then
+        return candidate
+      end
+    end
+  end
+  return nil
+end
+
+local tern_exe_cache = nil
+local tern_exe_checked = false
+
+--- Tern pauses window-half timers while the window is idle, so the bridge
+--- poller in window.luau may not run on its own. Run the plugin's dispatch
+--- action through `tern ctl`, which reaches the window as a normal command
+--- event and drains the queue without changing focus.
+local function wake_window(pane)
+  if not tern_exe_checked then
+    tern_exe_checked = true
+    tern_exe_cache = tern_executable()
+  end
+  if not tern_exe_cache then
+    return
+  end
+  local socket = vim.env.TERN_PANE_SOCKET
+  local argv
+  if socket and socket ~= "" then
+    argv = {
+      tern_exe_cache,
+      "ctl",
+      "plugins",
+      "run",
+      "plugin.tern-nvim-agent.dispatch",
+    }
+  else
+    -- Without a daemon relay endpoint (for example a headless test that only
+    -- sets TERN_PANE), a redraw through `tern focus` is the fallback wake.
+    argv = { tern_exe_cache, "focus", tostring(pane) }
+  end
+  pcall(vim.fn.jobstart, argv, {
+    stdout_buffered = false,
+    stderr_buffered = false,
+  })
+end
+
 --- Send one op to the Tern plugin and wait for its response.
 --- Returns the decoded response table, or nil + error message.
 local function request(op, payload, timeout_ms)
@@ -141,7 +213,9 @@ local function request(op, payload, timeout_ms)
     return nil, "写入 Tern 请求失败: " .. tostring(write_err)
   end
 
+  wake_window(pane)
   local deadline = vim.uv.now() + (timeout_ms or M.config.timeout_ms)
+  local next_wake = vim.uv.now() + 400
   local response = nil
   local parse_err = nil
   while vim.uv.now() <= deadline do
@@ -162,6 +236,10 @@ local function request(op, payload, timeout_ms)
     vim.wait(M.config.poll_ms, function()
       return vim.uv.fs_stat(response_path) ~= nil
     end, 5)
+    if not response and vim.uv.now() >= next_wake then
+      wake_window(pane)
+      next_wake = vim.uv.now() + 400
+    end
   end
 
   pcall(vim.uv.fs_unlink, response_path)

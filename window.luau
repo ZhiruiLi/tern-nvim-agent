@@ -240,29 +240,49 @@ local function processFile(cx: WindowCx, name: string)
 	end
 end
 
+local function drain(cx: WindowCx)
+	local ok, err = pcall(function()
+		local names = tern.fs.list(REQUEST_DIR)
+		local handled = 0
+		for _, name in names do
+			if handled >= MAX_REQUESTS_PER_TICK then
+				break
+			end
+			if string.sub(name, -5) == ".json" then
+				handled += 1
+				processFile(cx, name)
+			end
+		end
+	end)
+	if not ok then
+		tern.log.warn("tern-nvim-agent: bridge drain failed: " .. tostring(err))
+	end
+end
+
 local tick: (cx: WindowCx?) -> ()
 
 tick = function(cx: WindowCx?)
 	if cx ~= nil then
-		local ok, err = pcall(function()
-			local names = tern.fs.list(REQUEST_DIR)
-			local handled = 0
-			for _, name in names do
-				if handled >= MAX_REQUESTS_PER_TICK then
-					break
-				end
-				if string.sub(name, -5) == ".json" then
-					handled += 1
-					processFile(cx, name)
-				end
-			end
-		end)
-		if not ok then
-			tern.log.warn("tern-nvim-agent: bridge tick failed: " .. tostring(err))
-		end
+		drain(cx)
 	end
 	tern.timer(POLL_MS, tick)
 end
+
+-- Event-driven trigger for the Neovim client: `tern ctl plugins run
+-- plugin.tern-nvim-agent.dispatch` reaches the window even when its timer
+-- callbacks are idle, so the client never depends on the polling timer alone.
+tern.command({
+	id = "dispatch",
+	title = "Dispatch Tern nvim agent requests",
+	description = "Internal: process queued Neovim bridge requests",
+	group = "Tern Nvim Agent",
+	available = function(_cx)
+		return false
+	end,
+	run = function(cx)
+		drain(cx)
+	end,
+})
 
 tern.fs.mkdir(REQUEST_DIR)
 tern.fs.mkdir(RESPONSE_DIR)
