@@ -315,15 +315,129 @@ local function deliver(agent, text, region)
   end
 end
 
---- The buffer range this send covers, with the buffer's changedtick.
+--- Reload a clean buffer whose file changed on disk; report conflicts for dirty ones.
+--- Returns "clean", "reloaded", "conflict", or "none".
+local function sync_buffer_with_disk(bufnr)
+  if bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return "none"
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" or not vim.uv.fs_stat(name) then
+    return "none"
+  end
+
+  if not vim.bo[bufnr].modified then
+    local read_ok, disk_lines = pcall(vim.fn.readfile, name)
+    if not read_ok or type(disk_lines) ~= "table" then
+      return "none"
+    end
+    local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    if #disk_lines == #buf_lines then
+      local same = true
+      for i = 1, #disk_lines do
+        if disk_lines[i] ~= buf_lines[i] then
+          same = false
+          break
+        end
+      end
+      if same then
+        return "clean"
+      end
+    end
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, disk_lines)
+    vim.bo[bufnr].modified = false
+    return "reloaded"
+  end
+
+  local prev_autoread = vim.o.autoread
+  if not prev_autoread then
+    vim.o.autoread = true
+  end
+  local _, output = pcall(vim.fn.execute, "silent checktime " .. bufnr)
+  if not prev_autoread then
+    vim.o.autoread = prev_autoread
+  end
+  local text = type(output) == "string" and output or ""
+  if text:match("W12") or text:find("has changed", 1, true) or text:find("has been changed", 1, true) then
+    return "conflict"
+  end
+  return "clean"
+end
+
+local function save_buffer(bufnr)
+  if bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false, "buffer 已失效"
+  end
+  if not vim.bo[bufnr].modified then
+    return true
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" then
+    return false, "buffer 没有文件名"
+  end
+  local ok, err = pcall(vim.api.nvim_buf_call, bufnr, function()
+    vim.cmd("silent write!")
+  end)
+  if not ok then
+    return false, tostring(err)
+  end
+  return true
+end
+
+local function find_sent_range(lines, sent_lines, preferred_first)
+  if not sent_lines or #sent_lines == 0 then
+    return nil
+  end
+  local total = #lines
+  local count = #sent_lines
+  local function matches(start)
+    if start < 1 or start + count - 1 > total then
+      return false
+    end
+    for i = 1, count do
+      if lines[start + i - 1] ~= sent_lines[i] then
+        return false
+      end
+    end
+    return true
+  end
+  if matches(preferred_first) then
+    return preferred_first, preferred_first + count - 1
+  end
+  local best_start = nil
+  local best_distance = nil
+  for start = 1, total - count + 1 do
+    if matches(start) then
+      local distance = math.abs(start - preferred_first)
+      if best_distance == nil or distance < best_distance then
+        best_start = start
+        best_distance = distance
+      end
+    end
+  end
+  if best_start then
+    return best_start, best_start + count - 1
+  end
+  return nil
+end
+
+--- The buffer range this send covers, with the buffer's changedtick and text.
 --- Mirrors the Herdr integration so sent paragraphs can be fenced in Markdown.
 local function sent_region(first, last)
   local bufnr = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(bufnr, math.max(first - 1, 0), last, false)
   return {
     bufnr = bufnr,
     tick = vim.b[bufnr].changedtick,
     first = first,
     last = last,
+    lines = lines,
     sent_at = os.date("%Y-%m-%d %H:%M:%S"),
   }
 end
@@ -334,17 +448,43 @@ function mark_sent(region)
   if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].filetype ~= "markdown" then
     return
   end
-  if vim.b[bufnr].changedtick ~= region.tick then
+  local sync = sync_buffer_with_disk(bufnr)
+  if sync == "conflict" then
+    notify(vim.log.levels.WARN, "文件已被其他进程修改且当前 buffer 有未保存改动，未标记已发送内容")
+    return
+  end
+  local reloaded = sync == "reloaded"
+  if not reloaded and vim.b[bufnr].changedtick ~= region.tick then
     notify(vim.log.levels.WARN, "发送期间 buffer 被改过，没有标记已发送的范围")
     return
   end
+
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local before = lines[region.first - 1]
-  if before and before:match("^~~~") and lines[region.last + 1] == "~~~" then
+  local first, last = region.first, region.last
+  if reloaded and region.lines and #region.lines > 0 then
+    local found_first, found_last = find_sent_range(lines, region.lines, region.first)
+    if not found_first then
+      notify(vim.log.levels.WARN, "文件已被其他进程修改，未找到已发送内容，没有标记")
+      return
+    end
+    first, last = found_first, found_last
+  end
+  if first < 1 or last > #lines or first > last then
+    notify(vim.log.levels.WARN, "发送范围超出当前文件，没有标记已发送内容")
     return
   end
-  vim.api.nvim_buf_set_lines(bufnr, region.first - 1, region.first - 1, false, { ("~~~(%s)"):format(region.sent_at) })
-  vim.api.nvim_buf_set_lines(bufnr, region.last + 1, region.last + 1, false, { "~~~" })
+  local before = lines[first - 1]
+  if before and before:match("^~~~") and lines[last + 1] == "~~~" then
+    return
+  end
+  vim.api.nvim_buf_set_lines(bufnr, first - 1, first - 1, false, { ("~~~(%s)"):format(region.sent_at) })
+  vim.api.nvim_buf_set_lines(bufnr, last + 1, last + 1, false, { "~~~" })
+  if vim.api.nvim_buf_get_name(bufnr) ~= "" then
+    local saved, save_err = save_buffer(bufnr)
+    if not saved then
+      notify(vim.log.levels.WARN, ("已标记已发送内容，但自动保存失败：%s"):format(tostring(save_err)))
+    end
+  end
 end
 
 --- Send text: the only agent in the current tab goes directly; otherwise pick.
@@ -412,6 +552,88 @@ function M.send_selection()
   local region = vim.fn.getregion(vim.fn.getpos("'<"), vim.fn.getpos("'>"), { type = vim.fn.visualmode() })
   local first, last = vim.fn.line("'<"), vim.fn.line("'>")
   M.send(table.concat(region, "\n"), sent_region(first, last))
+end
+
+local function notify_wrap_saved_failure(err)
+  notify(vim.log.levels.WARN, ("已包裹内容，但自动保存失败：%s"):format(tostring(err)))
+end
+
+local function wrap_range(first, last)
+  local bufnr = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  if first > last then
+    first, last = last, first
+  end
+  if first < 1 or last > #lines or first > last then
+    notify(vim.log.levels.WARN, "没有可以包裹的内容")
+    return
+  end
+  local selected = vim.api.nvim_buf_get_lines(bufnr, first - 1, last, false)
+  if table.concat(selected, ""):match("^%s*$") then
+    notify(vim.log.levels.WARN, "没有可以包裹的内容")
+    return
+  end
+  local before = lines[first - 1]
+  if before and before:match("^~~~") and lines[last + 1] == "~~~" then
+    return
+  end
+  local stamp = os.date("%Y-%m-%d %H:%M:%S")
+  vim.api.nvim_buf_set_lines(bufnr, first - 1, first - 1, false, { ("~~~(%s)"):format(stamp) })
+  vim.api.nvim_buf_set_lines(bufnr, last + 1, last + 1, false, { "~~~" })
+  if vim.api.nvim_buf_get_name(bufnr) ~= "" then
+    local saved, save_err = save_buffer(bufnr)
+    if not saved then
+      notify_wrap_saved_failure(save_err)
+    end
+  end
+end
+
+local function with_synced_buffer(fn)
+  local bufnr = vim.api.nvim_get_current_buf()
+  if vim.bo[bufnr].filetype ~= "markdown" then
+    notify(vim.log.levels.WARN, "只有 markdown buffer 支持 ~~~ 包裹")
+    return
+  end
+  local sync = sync_buffer_with_disk(bufnr)
+  if sync == "conflict" then
+    notify(vim.log.levels.WARN, "文件已被其他进程修改且当前 buffer 有未保存改动，未包裹")
+    return
+  end
+  fn()
+end
+
+--- Manually wrap a line range with ~~~ fences (date stamp on top) and save, without sending.
+function M.wrap_range(first, last)
+  with_synced_buffer(function()
+    wrap_range(first, last)
+  end)
+end
+
+function M.wrap_paragraph()
+  with_synced_buffer(function()
+    local _, first, last = object_text("ip")
+    wrap_range(first, last)
+  end)
+end
+
+function M.wrap_line()
+  with_synced_buffer(function()
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    wrap_range(line, line)
+  end)
+end
+
+function M.wrap_buffer()
+  with_synced_buffer(function()
+    wrap_range(1, vim.api.nvim_buf_line_count(0))
+  end)
+end
+
+function M.wrap_selection()
+  with_synced_buffer(function()
+    local first, last = vim.fn.line("v"), vim.fn.line(".")
+    wrap_range(first, last)
+  end)
 end
 
 return M
