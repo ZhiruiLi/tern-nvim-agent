@@ -374,6 +374,258 @@ function M.agents(filter)
   return result
 end
 
+--- CodeBuddy stores sessions under ~/.codebuddy/projects/<encoded-cwd>/<id>.jsonl.
+---@param cwd string
+---@return string
+local function encode_project_dir(cwd)
+  local normalized = (vim.fs.normalize(cwd):gsub("/+$", ""))
+  return (normalized:gsub("[/\\:]+", "-")):lower()
+end
+
+---@param cwd string
+---@return string?
+local function codebuddy_project_dir(cwd)
+  local projects = vim.fs.joinpath(vim.fn.expand("~"), ".codebuddy", "projects")
+  local target = encode_project_dir(cwd)
+  local handle = vim.uv.fs_scandir(projects)
+  if not handle then
+    return nil
+  end
+  while true do
+    local name, typ = vim.uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    if (typ == "directory" or typ == nil) and name:lower() == target then
+      local dir = vim.fs.joinpath(projects, name)
+      local stat = vim.uv.fs_stat(dir)
+      if stat and stat.type == "directory" then
+        return dir
+      end
+    end
+  end
+  return nil
+end
+
+---@param dir string
+---@return { path: string, mtime: number }[]
+local function session_files(dir)
+  local files = {}
+  local handle = vim.uv.fs_scandir(dir)
+  if not handle then
+    return files
+  end
+  while true do
+    local name = vim.uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    if name:match("%.jsonl$") then
+      local path = vim.fs.joinpath(dir, name)
+      local stat = vim.uv.fs_stat(path)
+      if stat and stat.type == "file" then
+        files[#files + 1] = {
+          path = path,
+          mtime = (stat.mtime and stat.mtime.sec or 0) * 1000 + math.floor((stat.mtime and stat.mtime.nsec or 0) / 1e6),
+        }
+      end
+    end
+  end
+  table.sort(files, function(a, b)
+    if a.mtime ~= b.mtime then
+      return a.mtime > b.mtime
+    end
+    return a.path < b.path
+  end)
+  return files
+end
+
+---@param path string
+---@return string?
+local function read_text(path)
+  local file = io.open(path, "rb")
+  if not file then
+    return nil
+  end
+  local text = file:read("*a")
+  file:close()
+  return text
+end
+
+--- Tool call ids from the agent transcript, used to find its session JSONL
+--- when the project directory holds sessions from several chats.
+---@param pane? number
+---@return string[]
+local function transcript_call_ids(pane)
+  if not pane then
+    return {}
+  end
+  local stdout = tern_cli({ "agents", "transcript", tostring(pane), "--last", "200", "--json" })
+  if not stdout then
+    return {}
+  end
+  local ok, messages = pcall(vim.json.decode, stdout)
+  if not ok or type(messages) ~= "table" then
+    return {}
+  end
+  local ids = {}
+  for _, message in ipairs(messages) do
+    for _, tool in ipairs(obj(obj(message).tools)) do
+      local id = str(tool.key):match("^tool:(.+)$")
+      if id then
+        ids[#ids + 1] = id
+      end
+    end
+  end
+  return ids
+end
+
+---@param files { path: string, mtime: number }[]
+---@param pane? number
+---@return string?
+local function choose_session_file(files, pane)
+  if #files == 0 then
+    return nil
+  end
+  if #files > 1 then
+    local ids = transcript_call_ids(pane)
+    if #ids > 0 then
+      for i = 1, math.min(#files, 20) do
+        local text = read_text(files[i].path)
+        if text then
+          for _, id in ipairs(ids) do
+            if text:find('"callId":"' .. id .. '"', 1, true) then
+              return files[i].path
+            end
+          end
+        end
+      end
+    end
+  end
+  return files[1].path
+end
+
+--- Extract the exact path a CodeBuddy edit tool call targeted.
+---@param name string
+---@param arguments any
+---@return string?
+local function edited_path(name, arguments)
+  if not ({
+    edit = true,
+    write = true,
+    multiedit = true,
+    notebookedit = true,
+    edit_file = true,
+    write_file = true,
+    create_file = true,
+    replace_in_file = true,
+  })[name:lower()] then
+    return nil
+  end
+  if type(arguments) == "string" then
+    local ok, decoded = pcall(vim.json.decode, arguments)
+    if not ok then
+      return nil
+    end
+    arguments = decoded
+  end
+  if type(arguments) ~= "table" then
+    return nil
+  end
+  local path = str(arguments.file_path)
+  if path == "" then
+    path = str(arguments.path)
+  end
+  if path == "" then
+    return nil
+  end
+  return path
+end
+
+--- Files changed by an agent through CodeBuddy's edit tools, newest edit first.
+--- Reads CodeBuddy's session JSONL for the agent's cwd; the session is matched
+--- by transcript call ids when the project has several sessions.
+---@param agent TernAgent|number
+---@return { path: string, count: number, last_at: number }[]? entries, string? err, string? session_file
+function M.changed_files(agent)
+  local pane, cwd
+  if type(agent) == "table" then
+    pane = tonumber(agent.pane)
+    cwd = str(agent.cwd)
+  else
+    pane = tonumber(agent)
+  end
+  if not cwd or cwd == "" then
+    local list, err = M.agents()
+    if not list then
+      return nil, err
+    end
+    if not pane then
+      return nil, "缺少目标 agent 的 pane id"
+    end
+    local found
+    for _, item in ipairs(list) do
+      if item.pane == pane then
+        found = item
+        break
+      end
+    end
+    if not found then
+      return nil, "找不到目标 agent"
+    end
+    cwd = found.cwd
+  end
+  if cwd == "" then
+    return nil, "agent 没有工作目录"
+  end
+  local dir = codebuddy_project_dir(cwd)
+  if not dir then
+    return nil, "没有找到 CodeBuddy 会话目录：" .. cwd
+  end
+  local session = choose_session_file(session_files(dir), pane)
+  if not session then
+    return nil, "没有找到 CodeBuddy 会话文件：" .. dir
+  end
+  local text = read_text(session)
+  if not text then
+    return nil, "读取 CodeBuddy 会话文件失败：" .. session
+  end
+
+  local changed = {}
+  local entries = {}
+  for line in text:gmatch("[^\r\n]+") do
+    local ok, record = pcall(vim.json.decode, line)
+    if ok and type(record) == "table" and record.type == "function_call" then
+      local path = edited_path(str(record.name), record.arguments)
+      if path then
+        if not path:match("^%a:[/\\]") and not path:match("^[/\\]") then
+          path = vim.fs.joinpath(cwd, path)
+        end
+        path = vim.fs.normalize(path)
+        local key = normalize_dir(path)
+        local entry = changed[key]
+        if not entry then
+          entry = { path = path, count = 0, last_at = 0 }
+          changed[key] = entry
+          entries[#entries + 1] = entry
+        end
+        entry.count = entry.count + 1
+        local ts = tonumber(record.timestamp)
+        if ts and ts > entry.last_at then
+          entry.last_at = ts
+        end
+      end
+    end
+  end
+  table.sort(entries, function(a, b)
+    if a.last_at ~= b.last_at then
+      return a.last_at > b.last_at
+    end
+    return normalize_dir(a.path) < normalize_dir(b.path)
+  end)
+  return entries, nil, session
+end
+
 --- Format an agent for pickers and notifications.
 function M.display(agent)
   local where = vim.fn.fnamemodify(agent.cwd ~= "" and agent.cwd or agent.title, ":t")
@@ -614,15 +866,11 @@ function mark_sent(region)
   end
 end
 
---- Send text: the only agent in the current tab goes directly; otherwise pick.
----@param text string
----@param region? table
-function M.send(text, region)
-  text = (text or ""):gsub("\r\n", "\n"):gsub("%s+$", "")
-  if text == "" then
-    notify(vim.log.levels.WARN, "没有可发送的内容")
-    return
-  end
+--- Resolve a target agent like send() does (tab → session → all) and pass it to
+--- on_select: directly when the current tab holds one agent, else via picker.
+---@param prompt? string
+---@param on_select fun(agent: TernAgent)
+function M.select_agent(prompt, on_select)
   local list, scope, err = targets()
   if not list then
     notify(vim.log.levels.ERROR, err or "读取 Tern agent 列表失败")
@@ -633,16 +881,30 @@ function M.send(text, region)
     return
   end
   if scope == "tab" and #list == 1 then
-    deliver(list[1], text, region)
+    on_select(list[1])
     return
   end
   vim.ui.select(list, {
-    prompt = ("发送给 Tern agent（%s）"):format(SCOPES[scope] or scope),
+    prompt = prompt or ("选择 Tern agent（%s）"):format(SCOPES[scope] or scope),
     format_item = M.display,
   }, function(agent)
     if agent then
-      deliver(agent, text, region)
+      on_select(agent)
     end
+  end)
+end
+
+--- Send text: the only agent in the current tab goes directly; otherwise pick.
+---@param text string
+---@param region? table
+function M.send(text, region)
+  text = (text or ""):gsub("\r\n", "\n"):gsub("%s+$", "")
+  if text == "" then
+    notify(vim.log.levels.WARN, "没有可发送的内容")
+    return
+  end
+  M.select_agent(nil, function(agent)
+    deliver(agent, text, region)
   end)
 end
 
