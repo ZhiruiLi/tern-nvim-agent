@@ -505,6 +505,15 @@ local function choose_session_file(files, pane)
   return files[1].path
 end
 
+---@param lines string[]
+---@return string
+local function lines_text(lines)
+  if #lines == 0 then
+    return ""
+  end
+  return table.concat(lines, "\n") .. "\n"
+end
+
 ---@param path string
 ---@return string[]
 local function read_lines(path)
@@ -531,6 +540,28 @@ local function read_lines(path)
     lines[#lines + 1] = text:sub(start):gsub("\r$", "")
   end
   return lines
+end
+
+--- Unified diff from the AI baseline snapshot to the current file on disk.
+--- Returns "" when identical; nil + err when the file has no AI file-history.
+---@param path string
+---@return string? diff, string? err
+function M.file_diff(path)
+  local info = M.file_history_for_path(path)
+  if not info then
+    return nil, "没有找到 AI 修改前快照"
+  end
+  local stat = vim.uv.fs_stat(path)
+  if not stat or stat.type ~= "file" then
+    return nil, "文件不存在：" .. path
+  end
+  local baseline = lines_text(info.baseline or {})
+  local current = lines_text(read_lines(path))
+  if baseline == current then
+    return ""
+  end
+  local body = vim.diff(baseline, current, { result_type = "unified", ctxlen = 3 })
+  return ("--- %s (AI 修改前)\n+++ %s (当前)\n"):format(path, path) .. body
 end
 
 --- Read the tail of a JSONL session file and return its last file-history-snapshot record.

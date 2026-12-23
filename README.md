@@ -76,6 +76,7 @@ tern.display(agent)                   -- 选择器/通知里使用的展示文�
 tern.ask(agent_or_pane, "prompt")     -- 直接发给指定 agent，返回 ok, err
 tern.changed_files(agent)             -- 该 agent 通过编辑工具改过的文件 {path, count, last_at}
 tern.file_history_for_path(path)      -- 最近 CodeBuddy 会话中该文件的 AI 前 baseline 快照
+tern.file_diff(path)                  -- AI baseline 到当前磁盘文件的 unified diff
 tern.select_agent(prompt, on_select)  -- 按 tab → session → 全部策略选择一个 agent
 tern.send("text")                     -- 按 tab → session → 全部策略选择并发送
 tern.send_paragraph() / send_line() / send_buffer() / send_selection()
