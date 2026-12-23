@@ -210,6 +210,12 @@ local function request(op, payload, timeout_ms)
   if body.pane == nil then
     body.pane = pane
   end
+  -- Every window shares one plugin data directory; naming the window lets the
+  -- window halves leave each other's requests alone.
+  local window_key = vim.env.TERN_WINDOW_KEY
+  if window_key and window_key ~= "" then
+    body.window = window_key
+  end
 
   local envelope = vim.json.encode(body)
   local wrote, write_err = write_atomic(request_path, envelope)
@@ -881,6 +887,90 @@ function M.ask(agent, text)
     return false, err
   end
   return true
+end
+
+--- List the saved sessions of the agent running in `agent` (an agent table or
+--- a pane id). Tern's CLI can only show them in a real pane, so the window
+--- half reads the agent's session list for us.
+--- Returns a list of { id, title, cwd, updated_at }, or nil + error.
+function M.sessions(agent)
+  local target = type(agent) == "table" and agent.pane or agent
+  target = tonumber(target)
+  if not target then
+    return nil, "缺少目标 agent 的 pane id"
+  end
+  local response, err = request("sessions", { pane = target })
+  if not response then
+    return nil, err
+  end
+  return obj(response.sessions), nil, str(response.agent)
+end
+
+--- Reopen a saved session next to `agent`'s pane and close the old pane.
+--- Returns the new pane id, or nil + error.
+function M.switch_session(agent, session_id)
+  local target = type(agent) == "table" and agent.pane or agent
+  target = tonumber(target)
+  if not target then
+    return nil, "缺少目标 agent 的 pane id"
+  end
+  session_id = str(session_id)
+  if session_id == "" then
+    return nil, "缺少 session id"
+  end
+  local response, err = request("switch", { pane = target, session = session_id })
+  if not response then
+    return nil, err
+  end
+  return tonumber(response.pane), nil
+end
+
+--- Format a session for pickers.
+---@param session { id: string, title?: string, cwd: string, updated_at: string }
+function M.display_session(session)
+  local where = vim.fn.fnamemodify(str(session.cwd), ":t")
+  local title = str(session.title)
+  if title == "" then
+    title = "(未命名)"
+  end
+  local when = str(session.updated_at):gsub("T", " "):gsub("%..*$", "")
+  return ("%s · %s · %s"):format(title, where, when)
+end
+
+--- Pick one of an agent's saved sessions and reopen it in that agent's pane.
+---@param agent? table|number agent table or pane id; picked when omitted
+function M.select_session(agent, prompt)
+  local function run(target)
+    local sessions, err = M.sessions(target)
+    if not sessions then
+      notify(vim.log.levels.ERROR, err or "读取 session 列表失败")
+      return
+    end
+    if #sessions == 0 then
+      notify(vim.log.levels.WARN, "这个 agent 还没有保存的 session")
+      return
+    end
+    vim.ui.select(sessions, {
+      prompt = prompt or "选择要切换的 session",
+      format_item = M.display_session,
+    }, function(session)
+      if not session then
+        return
+      end
+      local pane, switch_err = M.switch_session(target, session.id)
+      if not pane then
+        notify(vim.log.levels.ERROR, switch_err or "切换 session 失败")
+        return
+      end
+      notify(vim.log.levels.INFO, ("已切换到 session（pane %s）"):format(tostring(pane)))
+    end)
+  end
+
+  if agent ~= nil then
+    run(agent)
+    return
+  end
+  M.select_agent("选择 Tern agent", run)
 end
 
 --- Resolve targets using the same scope order as the Herdr integration:
