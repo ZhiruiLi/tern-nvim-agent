@@ -75,6 +75,7 @@ tern.agents({ same_tab = true })
 tern.display(agent)                   -- 选择器/通知里使用的展示文本
 tern.ask(agent_or_pane, "prompt")     -- 直接发给指定 agent，返回 ok, err
 tern.changed_files(agent)             -- 该 agent 通过编辑工具改过的文件 {path, count, last_at}
+tern.file_history_for_path(path)      -- 最近 CodeBuddy 会话中该文件的 AI 前 baseline 快照
 tern.select_agent(prompt, on_select)  -- 按 tab → session → 全部策略选择一个 agent
 tern.send("text")                     -- 按 tab → session → 全部策略选择并发送
 tern.send_paragraph() / send_line() / send_buffer() / send_selection()
@@ -126,6 +127,7 @@ Tern 没有面向外部进程的 `cx.agents:ask` CLI，所以只有投递 prompt
 
 - 只识别 Tern 的 **agent block**（omp、ACP chat 等）以及 Tern 按 agent 识别的 shell 中 omp；普通 terminal block 里运行的 TUI agent 如果未被 Tern 视为 agent，就不在 `agents()` 列表里。
 - `changed_files()` 读取 CodeBuddy 存在 `~/.codebuddy/projects/<编码后的 cwd>/<session>.jsonl` 里的会话记录，按 transcript 的 tool call id 匹配会话；只覆盖 Edit / Write / MultiEdit / NotebookEdit 等编辑工具改过的文件，Bash / PowerShell 命令中写入的文件不在其中。
+- `file_history_for_path()` 读取最近 8 个有内容的 CodeBuddy 会话 JSONL 里最后一个 `file-history-snapshot` 记录，再用 `~/.codebuddy/file-history/<session>/` 下的 `@v1` 快照作为 AI 修改前基线；没有快照记录的文件返回 nil。
 - Tern 目前没有 workspace 概念，所以范围使用 `tab → session → 全部`；同目录信息通过 `same_cwd` 提供，默认策略不单独使用它。
 - 文件桥接按每用户数据目录权限隔离；任何能以当前用户身份运行的本地进程都能向该目录写请求，请只在个人可信环境使用。
 

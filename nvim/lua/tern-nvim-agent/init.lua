@@ -505,6 +505,206 @@ local function choose_session_file(files, pane)
   return files[1].path
 end
 
+---@param path string
+---@return string[]
+local function read_lines(path)
+  local file = io.open(path, "rb")
+  if not file then
+    return {}
+  end
+  local text = file:read("*a")
+  file:close()
+  if text == "" then
+    return {}
+  end
+  local lines = {}
+  local start = 1
+  while true do
+    local pos = text:find("\n", start, true)
+    if not pos then
+      break
+    end
+    lines[#lines + 1] = text:sub(start, pos - 1):gsub("\r$", "")
+    start = pos + 1
+  end
+  if start <= #text then
+    lines[#lines + 1] = text:sub(start):gsub("\r$", "")
+  end
+  return lines
+end
+
+--- Read the tail of a JSONL session file and return its last file-history-snapshot record.
+---@param session_file string
+---@param max_bytes? number
+---@return table?
+local function last_snapshot(session_file, max_bytes)
+  local stat = vim.uv.fs_stat(session_file)
+  if not stat or stat.type ~= "file" then
+    return nil
+  end
+  local size = stat.size or 0
+  local limit = max_bytes or (512 * 1024)
+  local function scan(chunk)
+    local best = nil
+    for line in (chunk .. "\n"):gmatch("(.-)\n") do
+      line = line:gsub("\r$", "")
+      if line:find('"type":"file-history-snapshot"', 1, true) then
+        local ok, record = pcall(vim.json.decode, line)
+        if ok and type(record) == "table" and record.type == "file-history-snapshot" then
+          best = record
+        end
+      end
+    end
+    return best
+  end
+
+  local file = io.open(session_file, "rb")
+  if not file then
+    return nil
+  end
+  local start = math.max(0, size - limit)
+  if start > 0 then
+    file:seek("set", start)
+    local chunk = file:read("*a")
+    if start > 0 then
+      local nl = chunk:find("\n", 1, true)
+      chunk = nl and chunk:sub(nl + 1) or ""
+    end
+    local best = scan(chunk)
+    if best then
+      file:close()
+      return best
+    end
+  end
+  file:seek("set", 0)
+  local chunk = file:read("*a")
+  file:close()
+  return scan(chunk)
+end
+
+---@class TernFileHistoryEntry
+---@field path string
+---@field baseline_path? string
+---@field session string
+---@field session_file string
+---@field cwd string
+---@field existed_at_track boolean
+---@field backup string
+
+---@return { at: number, entries: TernFileHistoryEntry[] }
+local function recent_file_history()
+  local now = vim.uv.now()
+  local cached = M._recent_history
+  if cached and now - cached.at < 10000 then
+    return cached
+  end
+  local projects = vim.fs.joinpath(vim.fn.expand("~"), ".codebuddy", "projects")
+  local candidates = {}
+  local dirs = vim.uv.fs_scandir(projects)
+  if dirs then
+    while true do
+      local dir_name, dir_type = vim.uv.fs_scandir_next(dirs)
+      if not dir_name then
+        break
+      end
+      if dir_type == "directory" or dir_type == nil then
+        local project_dir = vim.fs.joinpath(projects, dir_name)
+        local files = vim.uv.fs_scandir(project_dir)
+        if files then
+          while true do
+            local name = vim.uv.fs_scandir_next(files)
+            if not name then
+              break
+            end
+            if name:match("%.jsonl$") then
+              local path = vim.fs.joinpath(project_dir, name)
+              local stat = vim.uv.fs_stat(path)
+              if stat and stat.type == "file" and (stat.size or 0) > 0 then
+                candidates[#candidates + 1] = {
+                  path = path,
+                  session = name:gsub("%.jsonl$", ""),
+                  mtime = (stat.mtime and stat.mtime.sec or 0) * 1000
+                    + math.floor((stat.mtime and stat.mtime.nsec or 0) / 1e6),
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  table.sort(candidates, function(a, b)
+    return a.mtime > b.mtime
+  end)
+
+  local entries = {}
+  for i = 1, math.min(#candidates, 8) do
+    local candidate = candidates[i]
+    local snapshot = last_snapshot(candidate.path)
+    if snapshot and type(snapshot.snapshot) == "table" then
+      local cwd = str(snapshot.cwd)
+      local tracked = obj(snapshot.snapshot.trackedFileBackups)
+      local history_dir = vim.fs.joinpath(vim.fn.expand("~"), ".codebuddy", "file-history", candidate.session)
+      for key, info in pairs(tracked) do
+        local data = obj(info)
+        local backup = str(data.backupFileName)
+        if backup ~= "" and cwd ~= "" then
+          local path = key
+          if not path:match("^%a:[/\\]") and not path:match("^[/\\]") then
+            path = vim.fs.joinpath(cwd, path)
+          end
+          path = vim.fs.normalize(path)
+          local existed = data.existedAtTrack ~= false
+          local baseline_file = nil
+          if existed then
+            baseline_file = vim.fs.joinpath(history_dir, (backup:gsub("@v%d+$", "@v1")))
+            if not vim.uv.fs_stat(baseline_file) then
+              baseline_file = nil
+            end
+          end
+          if not existed or baseline_file then
+            entries[#entries + 1] = {
+              path = path,
+              baseline_path = baseline_file,
+              session = candidate.session,
+              session_file = candidate.path,
+              cwd = cwd,
+              existed_at_track = existed,
+              backup = backup,
+            }
+          end
+        end
+      end
+    end
+  end
+  M._recent_history = { at = now, entries = entries }
+  return M._recent_history
+end
+
+--- Latest file-history entry for `path` among recent CodeBuddy sessions.
+--- Returns the pre-AI baseline lines (empty for a new file) and session metadata.
+---@param path string
+---@return { path: string, baseline: string[], session: string, session_file: string, cwd: string, existed_at_track: boolean, backup: string }?
+function M.file_history_for_path(path)
+  local target = normalize_dir(vim.fs.normalize(path))
+  local index = recent_file_history()
+  for _, entry in ipairs(index.entries) do
+    if normalize_dir(entry.path) == target then
+      local baseline = entry.baseline_path and read_lines(entry.baseline_path) or {}
+      return {
+        path = entry.path,
+        baseline = baseline,
+        session = entry.session,
+        session_file = entry.session_file,
+        cwd = entry.cwd,
+        existed_at_track = entry.existed_at_track,
+        backup = entry.backup,
+      }
+    end
+  end
+  return nil
+end
+
 --- Extract the exact path a CodeBuddy edit tool call targeted.
 ---@param name string
 ---@param arguments any
