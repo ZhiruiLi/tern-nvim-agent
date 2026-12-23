@@ -458,6 +458,100 @@ local function read_text(path)
   return text
 end
 
+--- The last `max_bytes` of a file, dropping a leading partial line.
+---@param path string
+---@param max_bytes number
+---@return string?
+local function read_tail(path, max_bytes)
+  local file = io.open(path, "rb")
+  if not file then
+    return nil
+  end
+  local size = file:seek("end")
+  local start = math.max(0, size - max_bytes)
+  file:seek("set", start)
+  local text = file:read("*a") or ""
+  file:close()
+  if start > 0 then
+    local newline = text:find("\n", 1, true)
+    text = newline and text:sub(newline + 1) or ""
+  end
+  return text
+end
+
+--- Plain text of one transcript entry, or "" when it carries none.
+---@param entry table
+---@return string
+local function message_text(entry)
+  local content = entry.content
+  if type(content) == "string" then
+    return content
+  end
+  if type(content) ~= "table" then
+    return ""
+  end
+  local parts = {}
+  for _, part in ipairs(content) do
+    if type(part) == "table" then
+      local kind = str(part.type)
+      if kind == "input_text" or kind == "output_text" or kind == "text" then
+        local text = str(part.text)
+        if text ~= "" then
+          parts[#parts + 1] = text
+        end
+      end
+    end
+  end
+  return table.concat(parts, "\n")
+end
+
+--- The last few messages of a saved session, for pickers that preview them.
+--- Reads only the tail of the transcript, so a long session stays cheap.
+--- Returns a list of { role, text }, or nil + error.
+---@param session { id: string, cwd: string }
+---@param opts? { count?: number, max_bytes?: number }
+function M.session_preview(session, opts)
+  opts = opts or {}
+  local id = str(obj(session).id)
+  local cwd = str(obj(session).cwd)
+  if id == "" then
+    return nil, "缺少 session id"
+  end
+  local dir = codebuddy_project_dir(cwd)
+  if not dir then
+    return nil, "找不到这个工作区的会话记录"
+  end
+  local path = vim.fs.joinpath(dir, id .. ".jsonl")
+  local tail = read_tail(path, opts.max_bytes or 512 * 1024)
+  if tail == nil then
+    return nil, "找不到这个 session 的记录"
+  end
+
+  local messages = {}
+  for line in tail:gmatch("[^\r\n]+") do
+    local ok, entry = pcall(vim.json.decode, line)
+    if ok and type(entry) == "table" and entry.type == "message" then
+      local role = str(entry.role)
+      if role == "user" or role == "assistant" then
+        local text = message_text(entry)
+        if text ~= "" then
+          messages[#messages + 1] = { role = role, text = text }
+        end
+      end
+    end
+  end
+
+  local count = tonumber(opts.count) or 6
+  if #messages > count then
+    local kept = {}
+    for index = #messages - count + 1, #messages do
+      kept[#kept + 1] = messages[index]
+    end
+    messages = kept
+  end
+  return messages, nil
+end
+
 --- Tool call ids from the agent transcript, used to find its session JSONL
 --- when the project directory holds sessions from several chats.
 ---@param pane? number
@@ -923,54 +1017,6 @@ function M.switch_session(agent, session_id)
     return nil, err
   end
   return tonumber(response.pane), nil
-end
-
---- Format a session for pickers.
----@param session { id: string, title?: string, cwd: string, updated_at: string }
-function M.display_session(session)
-  local where = vim.fn.fnamemodify(str(session.cwd), ":t")
-  local title = str(session.title)
-  if title == "" then
-    title = "(未命名)"
-  end
-  local when = str(session.updated_at):gsub("T", " "):gsub("%..*$", "")
-  return ("%s · %s · %s"):format(title, where, when)
-end
-
---- Pick one of an agent's saved sessions and reopen it in that agent's pane.
----@param agent? table|number agent table or pane id; picked when omitted
-function M.select_session(agent, prompt)
-  local function run(target)
-    local sessions, err = M.sessions(target)
-    if not sessions then
-      notify(vim.log.levels.ERROR, err or "读取 session 列表失败")
-      return
-    end
-    if #sessions == 0 then
-      notify(vim.log.levels.WARN, "这个 agent 还没有保存的 session")
-      return
-    end
-    vim.ui.select(sessions, {
-      prompt = prompt or "选择要切换的 session",
-      format_item = M.display_session,
-    }, function(session)
-      if not session then
-        return
-      end
-      local pane, switch_err = M.switch_session(target, session.id)
-      if not pane then
-        notify(vim.log.levels.ERROR, switch_err or "切换 session 失败")
-        return
-      end
-      notify(vim.log.levels.INFO, ("已切换到 session（pane %s）"):format(tostring(pane)))
-    end)
-  end
-
-  if agent ~= nil then
-    run(agent)
-    return
-  end
-  M.select_agent("选择 Tern agent", run)
 end
 
 --- Resolve targets using the same scope order as the Herdr integration:
