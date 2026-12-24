@@ -215,22 +215,15 @@ local function handleRequest(cx: WindowCx, request: { [string]: any }): { [strin
 			return { ok = false, id = id, error = "ask requires non-empty text" }
 		end
 
-		local status = "accepted"
 		local ok, result = pcall(function()
-			if type(cx.agents.try_ask) == "function" then
-				return cx.agents:try_ask(target, text)
-			end
-			cx.agents:ask(target, text)
-			return nil
+			return cx.agents:try_ask(target, text)
 		end)
 		if not ok then
 			return { ok = false, id = id, error = tostring(result) }
 		end
-		if type(result) == "table" then
-			status = asString(result.status)
-			if status == "busy" or status == "exited" then
-				return { ok = false, id = id, status = status, error = "agent " .. status }
-			end
+		local status = asString(result.status)
+		if status == "busy" or status == "exited" then
+			return { ok = false, id = id, status = status, error = "agent " .. status }
 		end
 		return { ok = true, id = id, pane = target, status = status }
 	end

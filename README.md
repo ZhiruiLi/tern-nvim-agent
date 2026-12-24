@@ -4,11 +4,14 @@ English | [简体中文](README.zh-CN.md)
 
 Send text from Neovim to the agent in the same Tern tab (split).
 
+Requires **Tern 1.0.3 or newer** — the window half calls `cx.agents:try_ask`,
+which older builds do not have.
+
 The repository has two halves:
 
 - **Tern window plugin** (repository root, `plugin.toml` + `window.luau`): uses
-  Tern's `cx.agents:list()` to find agents and `cx.agents:ask` / `try_ask` to
-  deliver prompts.
+  Tern's `cx.agents:list()` to find agents and `cx.agents:try_ask` to deliver
+  prompts.
 - **Neovim client** (`nvim/lua/tern-nvim-agent/init.lua`): when Neovim runs
   inside a Tern pane, calls the plugin APIs through a small file bridge in the
   plugin data directory. It lists agents through Tern's CLI, sends prompts with
@@ -145,8 +148,7 @@ Request / response format:
   writes the response and removes the request; reloading the plugin cleans up
   leftover files.
 - `ask` uses `cx.agents:try_ask`, returning `accepted` / `queued` / `busy` /
-  `exited`; `busy` / `exited` are reported as failures to Neovim. On older Tern
-  builds without `try_ask` it falls back to `cx.agents:ask`.
+  `exited`; `busy` / `exited` are reported as failures to Neovim.
 - Data directory resolution follows Tern's docs: Windows
   `%LOCALAPPDATA%\Tern\plugin-data\tern-nvim-agent`; macOS
   `~/Library/Application Support/Tern/plugin-data/tern-nvim-agent`; Linux

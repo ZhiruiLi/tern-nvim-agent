@@ -4,9 +4,11 @@
 
 从 Neovim 向 Tern 同一标签页（分屏）里的 agent 发送文本。
 
+需要 **Tern 1.0.3 或更新版本**——窗口半边会调用 `cx.agents:try_ask`，旧版本没有这个 API。
+
 仓库包含两半：
 
-- **Tern 窗口插件**（仓库根目录，`plugin.toml` + `window.luau`）：用 Tern 的 `cx.agents:list()` 识别 agent，用 `cx.agents:ask` / `try_ask` 投递 prompt。
+- **Tern 窗口插件**（仓库根目录，`plugin.toml` + `window.luau`）：用 Tern 的 `cx.agents:list()` 识别 agent，用 `cx.agents:try_ask` 投递 prompt。
 - **Neovim 客户端**（`nvim/lua/tern-nvim-agent/init.lua`）：在 Tern 窗格内运行 Neovim 时，通过插件数据目录里的文件桥接调用上述 API。它通过 Tern CLI 列出 agent，以“当前 tab 唯一 agent 直接发，否则选择”的方式发送 prompt，并从 CodeBuddy 会话记录读取修改文件列表和 AI diff 快照。
 
 ## 需要 Tern SDK 吗？
@@ -123,7 +125,7 @@ Tern 没有面向外部进程的 `cx.agents:ask` CLI，所以只有投递 prompt
 ```
 
 - Tern 窗口插件每 50ms 轮询 `requests/`，逐个处理并写响应、删除请求；插件重载时清理残留文件。
-- `ask` 使用 `cx.agents:try_ask` 返回 `accepted` / `queued` / `busy` / `exited`；`busy` / `exited` 会作为失败回传 Neovim。旧版 Tern 没有 `try_ask` 时退回 `cx.agents:ask`。
+- `ask` 使用 `cx.agents:try_ask` 返回 `accepted` / `queued` / `busy` / `exited`；`busy` / `exited` 会作为失败回传 Neovim。
 - 路径解析规则与 Tern 文档一致：Windows `%LOCALAPPDATA%\Tern\plugin-data\tern-nvim-agent`；macOS `~/Library/Application Support/Tern/plugin-data/tern-nvim-agent`；Linux `$XDG_STATE_HOME/tern/plugin-data/tern-nvim-agent`（默认 `~/.local/state/tern`）；设置 `TERN_CONFIG_DIR` 时为其目录下的 `plugin-data/tern-nvim-agent`。可用 `TERN_NVIM_AGENT_DATA_DIR` 或 `tern.setup({ data_dir = ... })` 覆盖。
 
 ## 限制

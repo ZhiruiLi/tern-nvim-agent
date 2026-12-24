@@ -2,6 +2,6 @@ schema = 1
 id = "tern-nvim-agent"
 name = "Tern Nvim Agent"
 version = "0.1.0"
-description = "Lets Neovim inside a Tern pane list and message agents in the same tab."
+description = "Lets Neovim inside a Tern pane list and message agents in the same tab. Needs Tern 1.0.3+."
 icon = "agent"
 window = "window.luau"
