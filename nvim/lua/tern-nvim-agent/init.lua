@@ -23,6 +23,21 @@ M.config = {
   timeout_ms = 3000,
   poll_ms = 20,
   data_dir = nil, -- override the Tern plugin data dir (tests or unusual setups)
+  -- How K previews a picture or text file:
+  --   mode = "split" (default): split `ratio` of this Neovim's pane on `dir`
+  --     ("auto" picks right when the pane is wider than tall, else down),
+  --     opened as a Tern file block and closed with Ctrl+Shift+W.
+  --   mode = "float": a small picture-in-picture in `corner` ("auto" picks the
+  --     corner nearest the cursor) at `size`, closed with Ctrl+Shift+W.
+  -- `mode` and `dir` may also be functions returning the choice.
+  preview = {
+    mode = "split",
+    dir = "auto",
+    ratio = 1 / 3,
+    aspect = 2.0, -- fallback cell height / width ratio when Tern's CLI is unavailable
+    corner = "auto",
+    size = { 0.2, 0.2 },
+  },
 }
 
 local sequence = 0
@@ -273,6 +288,456 @@ function M.ping(timeout_ms)
     return nil, err
   end
   return response
+end
+
+--- File links on one line: Markdown `[text](path)` / `![alt](path)` and Org
+--- `[[path]]` / `[[path][desc]]`. Returns `{ target, first, last }` per link,
+--- in order.
+---@param line string
+---@return { target: string, first: number, last: number }[]
+local function image_links(line)
+  local links = {}
+  local function add(first, last, target)
+    target = vim.trim(target)
+    -- Markdown allows `<path>` and a trailing title: ![alt](path "title").
+    target = target:match("^<(.*)>$") or target
+    target = target:match("^(%S+)%s+[\"'].*[\"']$") or target
+    -- Org writes file links as [[file:path]].
+    target = target:gsub("^file:", "")
+    if target ~= "" then
+      links[#links + 1] = { target = target, first = first, last = last }
+    end
+  end
+
+  local index = 1
+  while true do
+    local first, last, target = line:find("!?%[[^%]]*%]%(([^)]*)%)", index)
+    if not first then
+      break
+    end
+    add(first, last, target)
+    index = last + 1
+  end
+
+  index = 1
+  while true do
+    local first, last, target = line:find("%[%[([^%]]+)%]", index)
+    if not first then
+      break
+    end
+    add(first, last, target)
+    index = last + 1
+  end
+
+  return links
+end
+
+--- Absolute path of a link target written in `bufnr`, or nil + error.
+---@param target string
+---@param bufnr number
+---@return string?, string?
+local function resolve_target(target, bufnr)
+  if target:match("^%a[%w+.-]*://") then
+    return nil, nil
+  end
+  local path = target
+  if path:sub(1, 1) == "~" then
+    path = vim.fn.expand(path)
+  end
+  if not path:match("^%a:[/\\]") and not path:match("^[/\\]") then
+    local dir = vim.fs.dirname(vim.api.nvim_buf_get_name(bufnr))
+    if not dir or dir == "" then
+      dir = vim.uv.cwd()
+    end
+    path = vim.fs.joinpath(dir, path)
+  end
+  path = vim.fs.normalize(path)
+  if not vim.uv.fs_stat(path) then
+    return nil, "文件不存在：" .. path
+  end
+  return path, nil
+end
+
+--- The preview this Neovim opened last, so a new one replaces it and a second
+--- request for the same picture focuses it instead of opening it again.
+local preview_pane = nil
+local preview_path = nil
+local preview_mode = nil
+local preview_temp = nil -- thumbnail file generated for an oversized image
+
+-- Tern only decodes raster images up to 4096 px a side; bigger ones show blank.
+local MAX_IMAGE_SIDE = 4096
+local THUMB_SIDE = 1600
+
+local function be16(bytes, pos)
+  local a, b = string.byte(bytes, pos, pos + 1)
+  return a * 256 + b
+end
+
+local function be32(bytes, pos)
+  local a, b, c, d = string.byte(bytes, pos, pos + 3)
+  return a * 16777216 + b * 65536 + c * 256 + d
+end
+
+local function le16(bytes, pos)
+  local a, b = string.byte(bytes, pos, pos + 1)
+  return a + b * 256
+end
+
+--- Pixel size of a PNG, JPEG or GIF from its header, or nil.
+local function image_size(path)
+  local file = io.open(path, "rb")
+  if not file then
+    return nil
+  end
+  local head = file:read(65536)
+  file:close()
+  if not head then
+    return nil
+  end
+  if #head >= 24 and head:sub(1, 8) == "\137PNG\r\n\26\n" and head:sub(13, 16) == "IHDR" then
+    return be32(head, 17), be32(head, 21)
+  end
+  if #head >= 10 and head:sub(1, 3) == "GIF" then
+    return le16(head, 7), le16(head, 9)
+  end
+  if #head >= 4 and string.byte(head, 1) == 0xFF and string.byte(head, 2) == 0xD8 then
+    local pos = 3
+    while pos + 9 < #head and pos < 65536 do
+      if string.byte(head, pos) ~= 0xFF then
+        pos = pos + 1
+      else
+        while string.byte(head, pos) == 0xFF do
+          pos = pos + 1
+        end
+        local marker = string.byte(head, pos)
+        pos = pos + 1
+        if marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) then
+          -- standalone marker
+        elseif pos + 2 > #head then
+          break
+        else
+          local len = be16(head, pos)
+          if marker >= 0xC0 and marker <= 0xCF and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+            if pos + 7 <= #head then
+              return be16(head, pos + 5), be16(head, pos + 3)
+            end
+            break
+          end
+          pos = pos + len
+        end
+      end
+    end
+  end
+  return nil
+end
+
+--- Write a thumbnail for an oversized image, returning its path or nil.
+local function scale_image(path)
+  local dst = vim.fn.tempname() .. ".png"
+  local argv
+  if vim.fn.has("win32") == 1 then
+    local function quote(p)
+      return "'" .. p:gsub("'", "''") .. "'"
+    end
+    local script = "Add-Type -AssemblyName System.Drawing; "
+      .. "$i=[System.Drawing.Image]::FromFile(" .. quote(path) .. "); "
+      .. "$s=[Math]::Min(1.0," .. tostring(THUMB_SIDE) .. "/[double][Math]::Max($i.Width,$i.Height)); "
+      .. "$w=[Math]::Max(1,[int]($i.Width*$s)); $h=[Math]::Max(1,[int]($i.Height*$s)); "
+      .. "$b=New-Object System.Drawing.Bitmap $w,$h; $g=[System.Drawing.Graphics]::FromImage($b); "
+      .. "$g.DrawImage($i,0,0,$w,$h); $b.Save(" .. quote(dst) .. ",[System.Drawing.Imaging.ImageFormat]::Png); "
+      .. "$g.Dispose(); $b.Dispose(); $i.Dispose()"
+    argv = { "powershell", "-NoProfile", "-NonInteractive", "-Command", script }
+  elseif vim.fn.has("mac") == 1 then
+    argv = { "sips", "-Z", tostring(THUMB_SIDE), path, "--out", dst }
+  else
+    argv = { "magick", path, "-resize", THUMB_SIDE .. "x" .. THUMB_SIDE .. ">", dst }
+  end
+  local job = vim.fn.jobstart(argv, { stdout_buffered = true })
+  if job <= 0 then
+    return nil
+  end
+  local status = vim.fn.jobwait({ job }, 15000)[1]
+  if status ~= 0 then
+    if status == -1 then
+      vim.fn.jobstop(job)
+    end
+    return nil
+  end
+  return vim.uv.fs_stat(dst) and dst or nil
+end
+
+--- The corner of this window nearest the cursor. A Tern float can only sit in
+--- a corner of the pane it floats over, so this is as close to the link as it
+--- gets.
+---@return string
+local function nearest_corner()
+  local ok_row, row = pcall(vim.fn.winline)
+  local ok_col, col = pcall(vim.fn.wincol)
+  if not ok_row or not ok_col then
+    return "br"
+  end
+  local height = vim.api.nvim_win_get_height(0)
+  local width = vim.api.nvim_win_get_width(0)
+  local top = row <= height / 2
+  local left = col <= width / 2
+  return (top and "t" or "b") .. (left and "l" or "r")
+end
+
+--- Pixel size of this Neovim's Tern pane, read from `tern inspect --json`.
+--- Returns width, height, or nil when the CLI cannot be reached.
+---@return number?, number?
+local function pane_dimensions()
+  local exe = str(vim.env.TERN_EXE)
+  local pane = M.pane()
+  if exe == "" or pane == nil then
+    return nil
+  end
+  local stdout = {}
+  local job = vim.fn.jobstart({ exe, "inspect", "--json" }, {
+    stdout_buffered = true,
+    on_stdout = function(_, lines)
+      vim.list_extend(stdout, lines)
+    end,
+  })
+  if job <= 0 then
+    return nil
+  end
+  vim.wait(1000, function()
+    return vim.fn.jobwait({ job }, 0)[1] ~= -1
+  end, 20)
+  if vim.fn.jobwait({ job }, 0)[1] == -1 then
+    vim.fn.jobstop(job)
+    return nil
+  end
+  local ok, decoded = pcall(vim.json.decode, table.concat(stdout, "\n"), { luanil = { object = true, array = true } })
+  if not ok or type(decoded) ~= "table" then
+    return nil
+  end
+  for _, info in ipairs(decoded.panes or {}) do
+    if info.pane == pane and type(info.width) == "number" and type(info.height) == "number" then
+      return info.width, info.height
+    end
+  end
+  return nil
+end
+
+--- Side of this Neovim's pane to split for a preview. `"auto"` compares the
+--- pane's real pixel width and height (from Tern), picking the larger dimension:
+--- right for a wide pane, down for a tall one. Falls back to estimated cells
+--- when Tern's CLI is not available.
+---@return string
+local function split_dir()
+  local defaults = obj(M.config.preview)
+  local dir = defaults.dir
+  if type(dir) == "function" then
+    dir = dir()
+  end
+  if dir ~= nil and dir ~= "auto" then
+    return dir
+  end
+  local width, height = pane_dimensions()
+  if width == nil then
+    width = vim.api.nvim_win_get_width(0)
+    height = vim.api.nvim_win_get_height(0) * (tonumber(defaults.aspect) or 2.0)
+  end
+  return width > height and "right" or "down"
+end
+
+--- Ask Tern to preview `path` in a split pane or a float over this Neovim's
+--- pane. Any preview this Neovim opened before is closed first, so there is
+--- one at most. `opts.mode` is "split" or "float" (defaults to
+--- `M.config.preview.mode`); split takes `opts.dir` ("right", "down", "left",
+--- "up" or "auto") and `opts.ratio`, float takes `opts.corner` and `opts.size`.
+--- Returns the preview's pane id, or nil + error.
+---@param path string
+---@param opts? { mode?: string | fun(): string, dir?: string | fun(): string, ratio?: number, corner?: string, size?: { number } }
+---@return number?, string?
+function M.preview(path, opts)
+  path = str(path)
+  if path == "" then
+    return nil, "缺少预览路径"
+  end
+  if preview_temp ~= nil then
+    pcall(vim.fn.delete, preview_temp)
+    preview_temp = nil
+  end
+
+  local send_path = path
+  local w, h = image_size(path)
+  if w and h and math.max(w, h) > MAX_IMAGE_SIDE then
+    local thumb = scale_image(path)
+    if not thumb then
+      return nil, ("图片 %dx%d 超过 Tern %dpx 上限，缩略图生成失败"):format(w, h, MAX_IMAGE_SIDE)
+    end
+    preview_temp = thumb
+    send_path = thumb
+  end
+
+  local defaults = obj(M.config.preview)
+  local options = obj(opts)
+  local mode = options.mode or defaults.mode or "split"
+  if type(mode) == "function" then
+    mode = mode()
+  end
+  -- Same mode: the window half replaces the file in the existing pane. Only a
+  -- switch between split and float closes the old pane first.
+  if preview_pane ~= nil and preview_mode ~= mode then
+    pcall(M.close_preview, preview_pane)
+  end
+
+  local op, body
+  if mode == "split" then
+    local dir = options.dir
+    if type(dir) == "function" then
+      dir = dir()
+    end
+    if dir == nil or dir == "auto" then
+      dir = split_dir()
+    end
+    op = "preview_split"
+    body = {
+      path = send_path,
+      dir = dir,
+      ratio = options.ratio or defaults.ratio or (1 / 3),
+    }
+  elseif mode == "float" then
+    local corner = options.corner or defaults.corner
+    if corner == nil or corner == "auto" then
+      corner = nearest_corner()
+    end
+    op = "preview"
+    body = {
+      path = send_path,
+      corner = corner,
+      size = options.size or defaults.size,
+    }
+  else
+    return nil, "未知的预览方式：" .. tostring(mode)
+  end
+
+  local response, err = request(op, body)
+  if not response then
+    if preview_temp ~= nil then
+      pcall(vim.fn.delete, preview_temp)
+      preview_temp = nil
+    end
+    return nil, err
+  end
+  preview_pane = tonumber(response.pane)
+  preview_path = path
+  preview_mode = mode
+  return preview_pane
+end
+
+--- Close a preview pane (default: the one this Neovim opened last). Tern only
+--- closes the preview this window opened last, never another pane.
+--- Returns true, or false + error.
+---@param pane? number
+---@return boolean, string?
+function M.close_preview(pane)
+  pane = tonumber(pane) or preview_pane
+  if pane == nil then
+    return true
+  end
+  if preview_pane == pane then
+    preview_pane = nil
+    preview_path = nil
+    preview_mode = nil
+  end
+  local response, err = request("close_preview", { pane = pane })
+  if not response then
+    return false, err
+  end
+  return true
+end
+
+--- Give the keyboard to a preview (default: the one this Neovim opened last):
+--- Ctrl+Shift+W closes it. Returns false when there is nothing to focus,
+--- for example because it was closed by hand.
+---@param pane? number
+---@return boolean, string?
+function M.focus_preview(pane)
+  pane = tonumber(pane) or preview_pane
+  if pane == nil then
+    return false, "没有打开的预览"
+  end
+  local response, err = request("focus_preview", { pane = pane })
+  if not response then
+    return false, err
+  end
+  if response.focused ~= true then
+    if preview_pane == pane then
+      preview_pane = nil
+      preview_path = nil
+      preview_mode = nil
+    end
+    return false, "预览已经关闭"
+  end
+  return true
+end
+
+--- Absolute path of the image link on the cursor's line: the link under the
+--- cursor when there is one, else the first on the line. Silent: nothing is
+--- notified, so callers that run on every cursor move can use it.
+---@return string?, string?
+function M.image_path_under_cursor()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local line = vim.api.nvim_buf_get_lines(bufnr, cursor[1] - 1, cursor[1], false)[1] or ""
+  local links = image_links(line)
+  if #links == 0 then
+    return nil, "当前行没有图片链接"
+  end
+
+  local column = cursor[2] + 1
+  local chosen = links[1]
+  for _, link in ipairs(links) do
+    if column >= link.first and column <= link.last then
+      chosen = link
+      break
+    end
+  end
+  return resolve_target(chosen.target, bufnr)
+end
+
+--- Preview the image link on the cursor's line in Tern.
+--- Returns the preview's pane id, or nil + error.
+---@param opts? { corner?: string, size?: { number } }
+---@return number?, string?
+function M.preview_under_cursor(opts)
+  local path, resolve_err = M.image_path_under_cursor()
+  if not path then
+    local message = resolve_err or "无法解析图片路径"
+    notify(vim.log.levels.ERROR, message)
+    return nil, message
+  end
+  local pane, err = M.preview(path, opts)
+  if not pane then
+    notify(vim.log.levels.ERROR, ("预览失败：%s"):format(err or "未知错误"))
+    return nil, err
+  end
+  return pane
+end
+
+--- Preview the link on the cursor's line, or hand the keyboard to the preview
+--- already showing it: asking twice for the same file focuses it
+--- (Ctrl+Shift+W closes it), asking for another one replaces it. Silent, so a caller can fall back to something else when the
+--- line has no link. Returns the preview's pane id, or nil + error.
+---@param opts? { mode?: string | fun(): string, dir?: string | fun(): string, ratio?: number, corner?: string, size?: { number } }
+---@return number?, string?
+function M.preview_or_focus_under_cursor(opts)
+  local path, resolve_err = M.image_path_under_cursor()
+  if not path then
+    return nil, resolve_err
+  end
+  if preview_pane ~= nil and preview_path == path then
+    local focused = M.focus_preview(preview_pane)
+    if focused then
+      return preview_pane
+    end
+  end
+  return M.preview(path, opts)
 end
 
 --- Find the current pane's tab, session and cwd from `tern inspect --json`.

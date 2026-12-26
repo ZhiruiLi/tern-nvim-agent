@@ -17,6 +17,135 @@ local MAX_REQUESTS_PER_TICK = 8
 local MAX_REQUEST_BYTES = 4 * 1024 * 1024
 local ID_PATTERN = "^[%w%-_]+$"
 
+local PREVIEW_CORNERS: { [string]: boolean } = { tl = true, tr = true, bl = true, br = true }
+local PREVIEW_DIRS: { [string]: boolean } = { right = true, down = true, left = true, up = true }
+
+-- The preview this window opened last, and the file it shows. Only that pane
+-- is ever closed or focused again: the ids in a request come from a file any
+-- local process can write.
+local preview_pane: number? = nil
+local preview_path: string? = nil
+local preview_mode: string? = nil
+
+local function containsPane(node: any, pane: number): boolean
+	if type(node) ~= "table" then
+		return false
+	end
+	if node.pane == pane then
+		return true
+	end
+	return containsPane(node[1], pane) or containsPane(node[2], pane)
+end
+
+--- The split in a TabTree whose child holds `pane`, plus whether it is the
+--- first (left/top) child. A split's ratio is the first child's share.
+local function findSplit(node: any, pane: number): (number?, boolean)
+	if type(node) ~= "table" or node.id == nil then
+		return nil, false
+	end
+	local a, b = node[1], node[2]
+	-- Prefer the deepest split holding the pane, not an outer split whose
+	-- subtree happens to contain it.
+	local id, first = findSplit(a, pane)
+	if id ~= nil then
+		return id, first
+	end
+	id, first = findSplit(b, pane)
+	if id ~= nil then
+		return id, first
+	end
+	if type(a) == "table" and type(b) == "table" then
+		if containsPane(a, pane) then
+			return node.id, true
+		elseif containsPane(b, pane) then
+			return node.id, false
+		end
+	end
+	return nil, false
+end
+
+local function samePath(a: string?, b: string?): boolean
+	if a == nil or b == nil then
+		return false
+	end
+	return (a:gsub("\\", "/"):lower()) == (b:gsub("\\", "/"):lower())
+end
+
+-- A window listing does not always report `kind`, so the path it shows counts
+-- as well.
+local function isPreview(cx: WindowCx, pane: number?): boolean
+	if pane == nil then
+		return false
+	end
+	local info = cx.session:pane(pane)
+	if info == nil then
+		return false
+	end
+	if info.kind == "file" then
+		return true
+	end
+	return samePath(info.path, preview_path)
+end
+
+local function closePreview(cx: WindowCx): boolean
+	local pane = preview_pane
+	preview_pane = nil
+	preview_path = nil
+	preview_mode = nil
+	if not isPreview(cx, pane) then
+		return false
+	end
+	local ok = pcall(cx.layout.close, cx.layout, pane :: number)
+	return ok
+end
+
+--- Show `path` in the existing split preview instead of closing and reopening
+--- the pane: focusing it and using `replace` keeps the split's direction and
+--- ratio untouched. Returns the pane that now shows it, or nil to fall back.
+local function replacePreview(cx: WindowCx, path: string, over: number?): (number?, string?)
+	local pane = preview_pane
+	if pane == nil then
+		return nil, "no pane"
+	end
+	if preview_mode ~= "split" then
+		return nil, "mode " .. tostring(preview_mode)
+	end
+	if not isPreview(cx, pane) then
+		return nil, "not preview"
+	end
+	if preview_path == path then
+		return pane, nil
+	end
+
+	local before: { [number]: boolean } = {}
+	for _, info in cx.session:panes() do
+		before[info.pane] = true
+	end
+	pcall(cx.layout.focus, cx.layout, pane)
+	local opened, openErr = pcall(cx.open, cx, path, "replace" :: any, { focus = false })
+	local created: number? = nil
+	local still = cx.session:pane(pane)
+	if still ~= nil and still.kind == "file" and not samePath(still.path, preview_path) then
+		created = pane
+	else
+		for _, info in cx.session:panes() do
+			if not before[info.pane] and (info.kind == "file" or samePath(info.path, path)) then
+				created = info.pane
+			end
+		end
+	end
+	if not opened or created == nil then
+		return nil, "open=" .. tostring(opened) .. " " .. tostring(openErr)
+			.. " still=" .. tostring(still and still.kind) .. ":" .. tostring(still and still.path)
+	end
+	preview_pane = created
+	preview_path = path
+	if over ~= nil then
+		pcall(cx.layout.focus, cx.layout, over)
+	end
+	return created, nil
+end
+
 local function asString(value: any): string
 	if type(value) == "string" then
 		return value
@@ -203,6 +332,177 @@ local function handleRequest(cx: WindowCx, request: { [string]: any }): { [strin
 			tern.log.warn("tern-nvim-agent: switched but could not close pane " .. tostring(pane) .. ": " .. tostring(closeErr))
 		end
 		return { ok = true, id = id, pane = newPane, closed = closed }
+	end
+
+	-- The preview is Tern's own file block for the picture, floated over the
+	-- pane that asked for it: a float snaps to a corner of that pane and never
+	-- dims the rest of the window, and `focus` stays false so the pane the
+	-- person is typing in keeps the keyboard.
+	--
+	-- `cx:open` answers nothing, so the new block is found by comparing the
+	-- window's panes before and after.
+	if op == "preview" then
+		local path = asString(request.path)
+		if path == "" then
+			return { ok = false, id = id, error = "preview requires a path" }
+		end
+		local over = asNumber(request.over) or asNumber(request.pane)
+		if over == nil then
+			return { ok = false, id = id, error = "preview requires a pane to float over" }
+		end
+		local corner = asString(request.corner)
+		if corner == "" then
+			corner = "br"
+		elseif not PREVIEW_CORNERS[corner] then
+			return { ok = false, id = id, error = "preview does not support corner " .. corner }
+		end
+
+		local size: { number }? = nil
+		if type(request.size) == "table" then
+			local w = asNumber(request.size[1])
+			local h = asNumber(request.size[2])
+			if w == nil or h == nil or w <= 0 or h <= 0 then
+				return { ok = false, id = id, error = "preview size must be two positive numbers" }
+			end
+			size = { w, h }
+		end
+
+		local replaced = replacePreview(cx, path, over)
+		if replaced ~= nil then
+			return { ok = true, id = id, pane = replaced, path = path, dir = dir, ratio = ratio, replaced = true }
+		end
+		closePreview(cx)
+
+		local before: { [number]: boolean } = {}
+		for _, info in cx.session:panes() do
+			before[info.pane] = true
+		end
+
+		local opened, openErr = pcall(cx.open, cx, path, "beside" :: any, { focus = false })
+		if not opened then
+			return { ok = false, id = id, error = tostring(openErr) }
+		end
+
+		local pane: number? = nil
+		for _, info in cx.session:panes() do
+			if not before[info.pane] and (info.kind == "file" or samePath(info.path, path)) then
+				pane = info.pane
+			end
+		end
+		if pane == nil then
+			return { ok = false, id = id, error = "Tern opened no file block for " .. path }
+		end
+
+		local floated, floatErr = cx.layout:float(pane, over, corner, { focus = false, size = size })
+		if not floated then
+			-- Leaving it beside the pane would split the layout the person is
+			-- working in, so a preview that cannot float goes away.
+			pcall(cx.layout.close, cx.layout, pane)
+			return { ok = false, id = id, error = floatErr or "could not float the preview" }
+		end
+		preview_pane = pane
+		preview_path = path
+		preview_mode = "float"
+		return { ok = true, id = id, pane = pane, path = path, corner = corner }
+	end
+
+	-- Split preview: Tern's own file block for the picture or text, split off
+	-- the asking pane on the chosen side at `ratio`. Native file blocks draw
+	-- even while unfocused; plugin blocks render an empty still frame.
+	if op == "preview_split" then
+		local path = asString(request.path)
+		if path == "" then
+			return { ok = false, id = id, error = "preview_split requires a path" }
+		end
+		local over = asNumber(request.over) or asNumber(request.pane)
+		if over == nil then
+			return { ok = false, id = id, error = "preview_split requires a pane to split" }
+		end
+		local dir = asString(request.dir)
+		if dir == "" then
+			dir = "right"
+		elseif not PREVIEW_DIRS[dir] then
+			return { ok = false, id = id, error = "preview_split does not support dir " .. dir }
+		end
+		local ratio = asNumber(request.ratio) or 1 / 3
+		if ratio <= 0 or ratio >= 1 then
+			return { ok = false, id = id, error = "preview_split ratio must be between 0 and 1" }
+		end
+
+		closePreview(cx)
+
+		local before: { [number]: boolean } = {}
+		for _, info in cx.session:panes() do
+			before[info.pane] = true
+		end
+		local opened, openErr = pcall(cx.open, cx, path, "beside" :: any, { focus = false })
+		if not opened then
+			return { ok = false, id = id, error = tostring(openErr) }
+		end
+
+		local pane: number? = nil
+		for _, info in cx.session:panes() do
+			if not before[info.pane] and (info.kind == "file" or samePath(info.path, path)) then
+				pane = info.pane
+			end
+		end
+		if pane == nil then
+			return { ok = false, id = id, error = "Tern opened no file block for " .. path }
+		end
+
+		if dir ~= "right" then
+			local moved, moveErr = pcall(cx.layout.move, cx.layout, pane, over, dir :: any)
+			if not moved then
+				pcall(cx.layout.close, cx.layout, pane)
+				return { ok = false, id = id, error = tostring(moveErr) }
+			end
+		end
+
+		local tab = cx.session:tab_of(pane)
+		local layout = tab and cx.session:layout(tab)
+		if tab and layout then
+			local splitId, isFirst = findSplit(layout.root, pane)
+			if splitId then
+				-- A TabTree split's ratio is the first child's share.
+				pcall(cx.layout.set_ratio, cx.layout, tab, splitId, if isFirst then ratio else 1 - ratio)
+			end
+		end
+		pcall(cx.layout.focus, cx.layout, over)
+
+		preview_pane = pane
+		preview_path = path
+		preview_mode = "split"
+		return { ok = true, id = id, pane = pane, path = path, dir = dir, ratio = ratio }
+	end
+
+	if op == "close_preview" then
+		local pane = asNumber(request.pane)
+		if pane ~= nil and pane ~= preview_pane then
+			return { ok = true, id = id, pane = pane, closed = false }
+		end
+		local closed = closePreview(cx)
+		return { ok = true, id = id, pane = pane, closed = closed }
+	end
+
+	-- Focus a preview that is already open (Ctrl+Shift+W closes it).
+	-- `focused = false` answers that there was nothing to focus, which the
+	-- client reads as "open it again".
+	if op == "focus_preview" then
+		local pane = asNumber(request.pane) or preview_pane
+		if pane == nil or pane ~= preview_pane then
+			return { ok = true, id = id, pane = pane, focused = false }
+		end
+		if not isPreview(cx, pane) then
+			preview_pane = nil
+			preview_path = nil
+			preview_mode = nil
+			return { ok = true, id = id, pane = pane, focused = false }
+		end
+		local focused, focusErr = pcall(cx.layout.focus, cx.layout, pane)
+		if not focused then
+			return { ok = false, id = id, error = tostring(focusErr) }
+		end
+		return { ok = true, id = id, pane = pane, focused = true }
 	end
 
 	if op == "ask" then
